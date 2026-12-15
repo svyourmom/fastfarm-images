@@ -14,3 +14,4 @@ Declarative netboot OS image recipes for [FastFarm](https://github.com/svyourmom
 | Directory | Name | Arch | Required Tags | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `alpine-compute/` | `alpine-compute` | `x86_64` | `#compute` | Minimal Alpine 3.20 netboot compute image with `python3`, `htop`, `iperf3`, SSH, and `fastfarm-ready`. Add manual tag `#compute` to a node (or pin it) in Node Inventory to boot it. |
+| `doom/` | `doom` | `x86_64` | `#doom` | Showcase Alpine 3.20 netboot image running `fbDOOM` + Freedoom Phase 1 (`freedoom1.wad`) directly on `/dev/fb0` (UEFI `efifb` / VGA framebuffer — no X11/GPU drivers required) alongside SSH and `fastfarm-ready`. Add manual tag `#doom` (or pin `doom`) and open the VM VNC console or attach a monitor + keyboard. |

@@ -1,0 +1,10 @@
+name: doom
+arch: x86_64
+priority: 10
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#doom"
+required_tags:
+  - "#doom"
+kernel_args: "console=tty0 console=ttyS0,115200"

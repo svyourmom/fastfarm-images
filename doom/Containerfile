@@ -1,0 +1,202 @@
+# doom/Containerfile — FastFarm showcase example: direct VGA / framebuffer DOOM
+# conforming to docs/CUSTOM_IMAGES.md.
+#
+# What it does:
+#   - Stage 1 builds fbDOOM (maximevince/fbDOOM, NOSDL=1) against musl and
+#     downloads Freedoom Phase 1 (freedoom1.wad, BSD-3-Clause open-source IWAD).
+#   - Stage 2 is the proven Alpine 3.20 + linux-lts FastFarm netboot rootfs
+#     (custom netboot initramfs, SSH, fastfarm-ready callback + 30 s heartbeat)
+#     plus /usr/local/bin/fbdoom, /usr/share/doom/freedoom1.wad, and a boot
+#     launcher that draws directly to /dev/fb0 (UEFI efifb / simpledrm / vesafb
+#     — no X11, Wayland, or GPU drivers required) and reads keyboard input from
+#     /dev/tty0 (AT/PS2 + best-effort USB HID).
+#
+# Controls on the VM VNC console or physical monitor/keyboard:
+#   Arrows = move/turn | Ctrl = fire | Space = open/use | Esc = menu | Backspace = restart
+#
+# Embedding rules: every helper script below is embedded as single-quoted
+# printf lines (zero single-quote characters inside embedded scripts) so the
+# Containerfile builds cleanly from any context (Git sync or inline Web UI).
+
+# ---------------------------------------------------------------------------
+# Stage 1: build fbDOOM (pure Linux /dev/fb0, no SDL/X11) + fetch Freedoom
+# ---------------------------------------------------------------------------
+FROM alpine:3.20 AS doom-builder
+
+RUN apk add --no-cache build-base curl git linux-headers unzip
+
+RUN set -e; \
+	git clone --depth 1 https://github.com/maximevince/fbDOOM.git /src/fbDOOM; \
+	sed -i 's/^CFLAGS+=-ggdb3 -Os/CFLAGS+=-Os -fcommon/' /src/fbDOOM/fbdoom/Makefile; \
+	make -C /src/fbDOOM/fbdoom NOSDL=1; \
+	strip /src/fbDOOM/fbdoom/fbdoom; \
+	test -x /src/fbDOOM/fbdoom/fbdoom
+
+RUN set -e; \
+	mkdir -p /usr/share/doom /tmp/freedoom; \
+	curl -fsSL -o /tmp/freedoom.zip \
+		https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip; \
+	unzip -q /tmp/freedoom.zip -d /tmp/freedoom; \
+	wad="$(find /tmp/freedoom -name freedoom1.wad | head -n 1)"; \
+	test -s "$wad"; \
+	cp "$wad" /usr/share/doom/freedoom1.wad; \
+	rm -rf /tmp/freedoom /tmp/freedoom.zip
+
+# ---------------------------------------------------------------------------
+# Stage 2: FastFarm Alpine 3.20 netboot rootfs + fbDOOM on /dev/fb0
+# ---------------------------------------------------------------------------
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates cpio gzip iproute2 kmod \
+	linux-lts linux-firmware-none linux-firmware-rtl_nic linux-firmware-tigon \
+	linux-firmware-bnx2 linux-firmware-bnx2x openssh-server
+
+COPY --from=doom-builder /src/fbDOOM/fbdoom/fbdoom /usr/local/bin/fbdoom
+COPY --from=doom-builder /usr/share/doom/freedoom1.wad /usr/share/doom/freedoom1.wad
+RUN chmod 755 /usr/local/bin/fbdoom
+
+# Detect the installed kernel version once and generate sshd host keys at
+# build time (the netboot rootfs is read-only squashfs).
+RUN set -e; \
+	kv=""; \
+	for d in /lib/modules/*; do \
+		[ -d "$d" ] || continue; \
+		kv="$(basename "$d")"; \
+	done; \
+	test -n "$kv"; \
+	printf '%s\n' "$kv" > /tmp/kver; \
+	ssh-keygen -A
+
+# Root account + sshd: key-only auth for root.
+RUN set -e; \
+	shadow_cols_before="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
+	sed -i "s/^root:[^:]*:/root:*:/" /etc/shadow; \
+	shadow_cols_after="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
+	grep -q "^root:\*:" /etc/shadow && [ "$shadow_cols_before" = "$shadow_cols_after" ] || { \
+		echo "failed to normalize root password field in /etc/shadow" >&2; \
+		exit 1; \
+	}; \
+	sshcfg=/etc/ssh/sshd_config; \
+	test -f "$sshcfg"; \
+	set_ssh() { \
+		sed -i "/^[[:space:]#]*$1[[:space:]]/d; /^[[:space:]#]*$1$/d" "$sshcfg"; \
+		printf "%s %s\n" "$1" "$2" >> "$sshcfg"; \
+	}; \
+	set_ssh PermitRootLogin prohibit-password; \
+	set_ssh PubkeyAuthentication yes; \
+	set_ssh PasswordAuthentication no; \
+	grep -q "^PermitRootLogin prohibit-password$" "$sshcfg" && \
+	grep -q "^PubkeyAuthentication yes$" "$sshcfg" && \
+	grep -q "^PasswordAuthentication no$" "$sshcfg"
+
+RUN printf '%s\n' '============================================================' \
+	'  FastFarm showcase image: doom (fbDOOM + Freedoom Phase 1)' \
+	'  Rendering directly to /dev/fb0 (VGA / UEFI efifb)' \
+	'  Controls: Arrows=move, Ctrl=fire, Space=use, Esc=menu' \
+	'============================================================' > /etc/motd
+
+# Stage the netboot initramfs root (Alpine busybox is dynamically linked).
+RUN set -e; \
+	mkdir -p /stage/bin /stage/lib /stage/etc/ssl/certs \
+		/stage/proc /stage/sys /stage/dev/pts /stage/tmp \
+		/stage/newroot /stage/usr/share/udhcpc; \
+	cp /bin/busybox /stage/bin/busybox; \
+	cd /stage/bin; \
+	for applet in sh mount umount mknod modprobe insmod losetup switch_root \
+		udhcpc wget dmesg tail cat grep cut tr hostname halt ifconfig route \
+		mkdir rm cp ln sleep echo ls chmod uname dirname basename readlink \
+		sync poweroff reboot; do \
+		ln -s busybox "$applet"; \
+	done; \
+	cp /lib/ld-musl-*.so.1 /stage/lib/; \
+	cp /etc/ssl/certs/ca-certificates.crt /stage/etc/ssl/certs/; \
+	: > /stage/etc/resolv.conf; \
+	cd /
+
+# /init — netboot PID 1 (fetches rootfs=<url>, mounts squashfs+overlay, switch_root).
+RUN printf '%s\n' '#!/bin/sh' '# /init — FastFarm netboot initramfs PID 1.' '#' '# POSIX sh / BusyBox ash only. No single-quote characters in this file.' '' 'export PATH=/bin:/sbin' '' 'fail_boot() {' '	echo ""' '	echo "============================================================"' '	echo "  FASTFARM NETBOOT FAILED"' '	echo "  reason: $1"' '	echo "============================================================"' '	dmesg 2>/dev/null | tail -n 20' '	echo "--- network interfaces ---"' '	cat /proc/net/dev 2>/dev/null' '	echo ""' '	if [ -e /dev/console ]; then' '		echo "dropping to debug shell on /dev/console"' '		exec sh </dev/console' '	fi' '	halt -f' '}' '' 'cmdline_arg() {' '	tr " " "\n" < /proc/cmdline 2>/dev/null |' '		grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' '' 'hostname fastfarm-netboot 2>/dev/null || true' '' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' 'mount -t tmpfs -o size=80% tmpfs /tmp || fail_boot "cannot mount tmpfs on /tmp"' '' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' 'modprobe loop || fail_boot "cannot load loop module"' 'modprobe squashfs || fail_boot "cannot load squashfs module"' 'modprobe overlay || fail_boot "cannot load overlay module"' '' 'for drv in af_packet e1000e r8169 igb igc ixgbe tg3 bnx2x bnx2 virtio_net virtio_pci virtio_blk virtio; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'rootfs_url=$(cmdline_arg rootfs)' '[ -n "$rootfs_url" ] || fail_boot "no rootfs=<url> kernel argument"' '' 'if [ "$(cmdline_arg FF_SKIP_NET)" = "1" ]; then' '	echo "FF_SKIP_NET=1: skipping DHCP"' 'else' '	lease=0' '	for nicdir in /sys/class/net/*; do' '		[ -d "$nicdir" ] || continue' '		nic=${nicdir##*/}' '		[ "$nic" = "lo" ] && continue' '		echo "trying DHCP on $nic"' '		if udhcpc -i "$nic" -n -q -t 5 -s /usr/share/udhcpc/default.script; then' '			lease=1' '			break' '		fi' '	done' '	[ "$lease" = "1" ] || fail_boot "no DHCP lease on any NIC"' 'fi' '' 'echo "fetching $rootfs_url"' 'wget -T 120 -O /tmp/rootfs.squashfs "$rootfs_url" ||' '	fail_boot "wget failed for $rootfs_url"' '[ -s /tmp/rootfs.squashfs ] || fail_boot "downloaded rootfs is empty"' '' '[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0' 'losetup /dev/loop0 /tmp/rootfs.squashfs || fail_boot "losetup failed"' 'mkdir -p /tmp/ro /tmp/work/upper /tmp/work/work /newroot' 'mount -t squashfs -o ro /dev/loop0 /tmp/ro ||' '	fail_boot "squashfs mount failed"' 'mount -t overlay overlay \' '	-o lowerdir=/tmp/ro,upperdir=/tmp/work/upper,workdir=/tmp/work/work \' '	/newroot || fail_boot "overlay mount failed"' '[ -x /newroot/sbin/init ] || fail_boot "image has no executable /sbin/init"' '' 'echo "switching root into the FastFarm DOOM image"' 'exec switch_root /newroot /sbin/init' 'fail_boot "switch_root failed"' > /stage/init
+RUN chmod 755 /stage/init
+
+# udhcpc event script for the initramfs.
+RUN printf '%s\n' '#!/bin/sh' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	ifconfig "$interface" 0.0.0.0 up 2>/dev/null || ip link set "$interface" up 2>/dev/null || true' '	;;' 'esac' 'exit 0' > /stage/usr/share/udhcpc/default.script
+RUN chmod 755 /stage/usr/share/udhcpc/default.script
+
+# Kernel module closure: storage + af_packet hard-required; NIC/virtio best effort.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	depmod -b / "$kv"; \
+	moddir="/lib/modules/$kv"; \
+	test -f "$moddir/modules.dep"; \
+	test -f "$moddir/modules.builtin"; \
+	: > /tmp/seeds.lines; \
+	for m in af_packet loop squashfs overlay; do \
+		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+		if [ -z "$line" ]; then \
+			if grep -Eq "/$m\.ko" "$moddir/modules.builtin"; then \
+				echo "required module $m is built into the kernel"; \
+				continue; \
+			fi; \
+			echo "required seed module $m not in modules.dep or modules.builtin" >&2; \
+			exit 1; \
+		fi; \
+		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	for m in e1000e r8169 igb igc ixgbe tg3 bnx2x bnx2 virtio_ring virtio virtio_pci virtio_net; do \
+		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+		if [ -z "$line" ]; then \
+			echo "best-effort seed module $m not in modules.dep; skipping"; \
+			continue; \
+		fi; \
+		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	while read -r line; do \
+		for f in $line; do \
+			f="${f%:}"; \
+			case "$f" in \
+			*/*.ko | */*.ko.gz | */*.ko.xz | */*.ko.zst) \
+				d="${f%/*}"; \
+				mkdir -p "/stage/lib/modules/$kv/$d"; \
+				cp "$moddir/$f" "/stage/lib/modules/$kv/$f"; \
+				;; \
+			esac; \
+		done; \
+	done < /tmp/seeds.lines; \
+	cp "$moddir/modules.dep" "/stage/lib/modules/$kv/modules.dep"; \
+	cp "$moddir/modules.builtin" "/stage/lib/modules/$kv/modules.builtin"
+
+# Pack the netboot initramfs.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	cd /stage; \
+	find . | cpio -o -H newc 2>/dev/null | gzip -9 > "/boot/initramfs-$kv"; \
+	cd /; \
+	size="$(stat -c %s "/boot/initramfs-$kv")"; \
+	echo "initramfs-$kv: $size bytes"; \
+	test -s "/boot/initramfs-$kv"; \
+	test "$size" -lt $((20 * 1024 * 1024))
+
+# /usr/local/bin/fastfarm-doom — framebuffer launcher (best-effort USB keyboard
+# modules, hides console cursor on tty1, runs fbdoom on /dev/fb0 with restart).
+RUN printf '%s\n' '#!/bin/sh' '# Launch fbDOOM on /dev/fb0 with Freedoom Phase 1.' '' 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin' 'export FRAMEBUFFER=/dev/fb0' '' '# Best-effort USB HID keyboard modules for bare-metal servers (VMs usually' '# use PS/2 i8042 which is built in).' 'for drv in xhci_pci ehci_pci ohci_pci usbhid hid_generic; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'while :; do' '	if [ -e /dev/fb0 ]; then' '		printf "\033[?25l" >/dev/tty1 2>/dev/null || true' '		echo "fastfarm-doom: launching fbDOOM on /dev/fb0" >&2' '		if [ -e /dev/tty1 ]; then' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad </dev/tty1 >/dev/tty1 2>&1 || true' '		else' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad || true' '		fi' '		sleep 1' '	else' '		echo "fastfarm-doom: /dev/fb0 not found; waiting..." >&2' '		sleep 5' '	fi' 'done' > /usr/local/bin/fastfarm-doom
+RUN chmod 755 /usr/local/bin/fastfarm-doom
+
+# /sbin/init — target image PID 1 (DHCP, sshd, fastfarm-ready, fbDOOM).
+RUN rm -f /sbin/init
+RUN printf '%s\n' '#!/bin/sh' '# /sbin/init — FastFarm DOOM image PID 1 (netbooted target).' '' 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin' 'export FF_SERVER FF_MAC FF_IMAGE FF_IP FF_SSH_PUBKEY FF_SSH_DIR' 'export FF_WAIT_NET_SEC FF_HEARTBEAT_SEC FF_RUNS' '' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' 'mount -t tmpfs tmpfs /run 2>/dev/null || true' 'mount -t tmpfs tmpfs /tmp 2>/dev/null || true' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' 'ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null || true' '' 'for nicdir in /sys/class/net/*; do' '	[ -d "$nicdir" ] || continue' '	nic=${nicdir##*/}' '	[ "$nic" = "lo" ] && continue' '	echo "starting DHCP on $nic"' '	udhcpc -i "$nic" -s /usr/share/udhcpc/default.script &' 'done' '' 'mkdir -p /run/sshd /var/empty' 'addgroup sshd 2>/dev/null || true' 'adduser -D -H -s /sbin/nologin -G sshd sshd 2>/dev/null || true' '/usr/sbin/sshd -e || echo "sshd failed to start" >&2' '' '/usr/local/bin/fastfarm-ready &' '/usr/local/bin/fastfarm-doom &' '' 'while :; do' '	sleep 3600' 'done' > /sbin/init
+RUN chmod 755 /sbin/init
+
+# fastfarm-ready — boot callback + 30 s heartbeat + /boot/ssh_pubkey injection.
+RUN printf '%s\n' '#!/bin/sh' 'set -u' '' 'cmdline_arg() {' '    tr " " "\n" < /proc/cmdline 2>/dev/null |' '        grep "^$1=" | tail -n 1 | cut -d= -f2-' > /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '}' '' 'read_first_line() {' '    line=""' '    if [ -r "$1" ]; then' '        IFS= read -r line <"$1" 2>/dev/null || line=""' '    fi' '    printf "%s" "$line"' '}' '' 'normalize_mac() {' '    m=$(printf "%s" "$1" | tr A-F a-f | tr -d " ")' '    case "$m" in' '        *-*) m=$(printf "%s" "$m" | tr "-" ":") ;;' '    esac' '    case "$m" in' '        *:*) printf "%s" "$m" ;;' '        ????????????) printf "%s" "$m" | sed "s/../&:/g; s/:$//" ;;' '        *) printf "%s" "$m" ;;' '    esac' '}' '' 'json_escape() {' '    printf "%s" "$1" | tr -d "\000-\037" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g"' '}' '' 'server="${FF_SERVER:-$(cmdline_arg FF_SERVER)}"' 'case "$server" in' '    http://* | https://*) base="$server" ;;' '    "") base="" ;;' '    *) base="http://$server" ;;' 'esac' '' 'mac="${FF_MAC:-}"' '[ -n "$mac" ] && mac=$(normalize_mac "$mac")' 'if [ -z "$mac" ]; then' '    bootif=$(cmdline_arg BOOTIF)' '    case "$bootif" in' '        01-*) bootif=${bootif#01-} ;;' '    esac' '    mac=$(normalize_mac "$bootif")' 'fi' 'if [ -z "$mac" ]; then' '    for path in /sys/class/net/*; do' '        [ -d "$path" ] || continue' '        name=${path##*/}' '        [ "$name" = "lo" ] && continue' '        candidate=$(normalize_mac "$(read_first_line "$path/address")")' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '        [ -n "$candidate" ] && { mac="$candidate"; break; }' '    done' 'fi' '' 'image="${FF_IMAGE:-$(cmdline_arg FF_IMAGE)}"' '[ -n "$image" ] || image="doom"' '' 'heartbeat_sec="${FF_HEARTBEAT_SEC:-30}"' 'case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac' 'runs="${FF_RUNS:-0}"' 'case "$runs" in "" | *[!0-9]*) runs=0 ;; esac' '' 'detect_ip() {' '    ip -4 -o addr show scope global 2>/dev/null |' '        awk "{print \$4}" | cut -d/ -f1 | head -n 1' '}' '' 'ip_addr="${FF_IP:-}"' 'if [ -z "$ip_addr" ]; then' '    waited=0' '    max_wait="${FF_WAIT_NET_SEC:-60}"' '    while [ "$waited" -lt "$max_wait" ]; do' '        ip_addr=$(detect_ip)' '        [ -n "$ip_addr" ] && break' '        waited=$((waited + 1))' '        sleep 1' '    done' 'fi' '' 'inject_ssh_key() {' '    key="${FF_SSH_PUBKEY:-}"' '    if [ -z "$key" ] && [ -r /run/fastfarm/ssh_pubkey ]; then' '        key=$(read_first_line /run/fastfarm/ssh_pubkey)' '    fi' '    if [ -z "$key" ] && [ -n "$base" ]; then' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '        key=$(wget -q -T 5 -O - "$base/boot/ssh_pubkey" 2>/dev/null | head -n 1)' '    fi' '    [ -n "$key" ] || return 0' '    ssh_dir="${FF_SSH_DIR:-/root/.ssh}"' '    mkdir -p "$ssh_dir" 2>/dev/null || return 0' '    chmod 700 "$ssh_dir" 2>/dev/null || true' '    auth="$ssh_dir/authorized_keys"' '    touch "$auth" 2>/dev/null || return 0' '    chmod 600 "$auth" 2>/dev/null || true' '    grep -qxF "$key" "$auth" 2>/dev/null || printf "%s\n" "$key" >>"$auth"' '}' 'inject_ssh_key' '' 'uptime_sec() {' '    up=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null)' '    case "$up" in "" | *[!0-9]*) up=0 ;; esac' '    printf "%s" "$up"' '}' '' 'post_ready() {' '    [ -n "$base" ] || return 1' '    body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec)}"' '    wget -q -T 10 -O /dev/null \' '        --header "Content-Type: application/json" \' '        --post-data "$body" \' '        "$base/api/v1/nodes/$mac/ready" 2>/dev/null' '}' '' 'if [ -z "$base" ] || [ -z "$mac" ]; then' '    echo "fastfarm-ready: FF_SERVER/MAC unresolved — agent idle" >&2' '    exit 1' 'fi' '' 'posted=0' 'while :; do' '    if post_ready; then' '        posted=$((posted + 1))' '        if [ "$runs" -gt 0 ] && [ "$posted" -ge "$runs" ]; then' '            exit 0' '        fi' '    fi' '    sleep "$heartbeat_sec"' 'done' >> /usr/local/bin/fastfarm-ready
+RUN chmod 755 /usr/local/bin/fastfarm-ready
+
+# udhcpc event script for the target image.
+RUN printf '%s\n' '#!/bin/sh' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	ifconfig "$interface" 0.0.0.0 up 2>/dev/null || ip link set "$interface" up 2>/dev/null || true' '	;;' 'esac' 'exit 0' > /usr/share/udhcpc/default.script
+RUN chmod 755 /usr/share/udhcpc/default.script
+
+# Drop staging intermediates and stock /boot/initramfs-lts so only
+# /boot/vmlinuz-lts + our custom /boot/initramfs-<kver> are extracted.
+RUN rm -rf /stage /tmp/kver /tmp/seeds.lines /boot/initramfs-lts
+RUN ls -l /boot
