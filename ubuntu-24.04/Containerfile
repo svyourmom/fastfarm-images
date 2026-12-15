@@ -1,0 +1,238 @@
+# ubuntu-24.04/Containerfile — FastFarm Ubuntu 24.04 LTS netboot image
+# conforming to docs/CUSTOM_IMAGES.md.
+#
+# What it produces:
+#   - Full Ubuntu 24.04 LTS rootfs with linux-image-generic (bare-metal + VM
+#     drivers and firmware), real systemd PID 1 (/lib/systemd/systemd),
+#     systemd-networkd DHCP, systemd-resolved, openssh-server (build-time host
+#     keys + key-only root auth), and fastfarm-ready.service.
+#   - A self-contained FastFarm netboot initramfs (/boot/initramfs-<kver>)
+#     using busybox-static, udhcpc + default.script, and decompressed (.ko)
+#     storage + NIC kernel modules with depmod -b /stage, so busybox modprobe
+#     loads them cleanly without needing zstd/glibc in the initramfs.
+#   - Stock initramfs-tools outputs (/boot/initrd.img*) are removed so only
+#     /boot/vmlinuz-* and our custom /boot/initramfs-<kver> are extracted.
+#
+# Embedding rules: every helper script/unit below is embedded via single-quoted
+# printf lines (zero single-quote characters inside embedded scripts) so the
+# Containerfile builds cleanly from any context (Git sync or inline Web UI).
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	linux-image-generic \
+	busybox-static \
+	ca-certificates \
+	cpio \
+	curl \
+	gzip \
+	htop \
+	iproute2 \
+	iputils-ping \
+	kmod \
+	openssh-server \
+	pciutils \
+	python3 \
+	systemd \
+	systemd-resolved \
+	systemd-sysv \
+	wget \
+	zstd \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Detect the installed kernel version once and generate sshd host keys at
+# build time (the netboot rootfs is read-only squashfs).
+RUN set -e; \
+	kv=""; \
+	for d in /lib/modules/*; do \
+		[ -d "$d" ] || continue; \
+		kv="$(basename "$d")"; \
+	done; \
+	test -n "$kv"; \
+	printf '%s\n' "$kv" > /tmp/kver; \
+	ssh-keygen -A
+
+# Root account + sshd: key-only root auth. In OpenSSH first-match-wins, and
+# Ubuntu 24.04 /etc/ssh/sshd_config includes /etc/ssh/sshd_config.d/*.conf at
+# the top, so 01-fastfarm.conf takes precedence cleanly.
+RUN set -e; \
+	shadow_cols_before="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
+	sed -i "s/^root:[^:]*:/root:*:/" /etc/shadow; \
+	shadow_cols_after="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
+	grep -q "^root:\*:" /etc/shadow && [ "$shadow_cols_before" = "$shadow_cols_after" ] || { \
+		echo "failed to normalize root password field in /etc/shadow" >&2; \
+		exit 1; \
+	}; \
+	mkdir -p /etc/ssh/sshd_config.d /run/sshd; \
+	printf '%s\n' \
+		'PermitRootLogin prohibit-password' \
+		'PubkeyAuthentication yes' \
+		'PasswordAuthentication no' \
+		> /etc/ssh/sshd_config.d/01-fastfarm.conf; \
+	sshd -T | grep -q "^permitrootlogin prohibit-password$" && \
+	sshd -T | grep -q "^pubkeyauthentication yes$" && \
+	sshd -T | grep -q "^passwordauthentication no$"
+
+# Stateless hostname, ephemeral machine-id, and login banner.
+RUN set -e; \
+	printf '%s\n' 'fastfarm-ubuntu' > /etc/hostname; \
+	printf '%s\n' '127.0.0.1 localhost' '127.0.1.1 fastfarm-ubuntu' > /etc/hosts; \
+	: > /etc/machine-id; \
+	: > /etc/fstab; \
+	printf '%s\n' '============================================================' \
+		'  FastFarm image: ubuntu-24.04 (Ubuntu 24.04 LTS + systemd)' \
+		'  Kernel: linux-image-generic (bare-metal + VM ready)' \
+		'============================================================' > /etc/motd
+
+# Configure systemd-networkd DHCP on all Ethernet interfaces (e*) and make
+# wait-online succeed as soon as any single NIC gets a lease (so multi-NIC
+# bare-metal servers with unplugged ports never stall for 2 minutes).
+# Note: /etc/resolv.conf is bind-mounted by buildah during RUN (EBUSY if
+# replaced at build time), so use systemd-tmpfiles to symlink it at boot.
+RUN set -e; \
+	mkdir -p /etc/systemd/network /etc/systemd/system/systemd-networkd-wait-online.service.d /etc/tmpfiles.d; \
+	printf '%s\n' '[Match]' 'Name=e*' '' '[Network]' 'DHCP=ipv4' \
+		> /etc/systemd/network/20-dhcp.network; \
+	printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=30' \
+		> /etc/systemd/system/systemd-networkd-wait-online.service.d/any.conf; \
+	printf '%s\n' 'L+ /etc/resolv.conf - - - - /run/systemd/resolve/stub-resolv.conf' \
+		> /etc/tmpfiles.d/fastfarm-resolv.conf
+
+# fastfarm-ready — boot callback + 30 s heartbeat + /boot/ssh_pubkey injection.
+# Also reads FF_MAC from /proc/cmdline (systemd does not forward kernel cmdline
+# KEY=VALUE tokens into service environments).
+RUN printf '%s\n' '#!/bin/sh' 'set -u' '' 'cmdline_arg() {' '    tr " " "\n" < /proc/cmdline 2>/dev/null |' '        grep "^$1=" | tail -n 1 | cut -d= -f2-' > /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '}' '' 'read_first_line() {' '    line=""' '    if [ -r "$1" ]; then' '        IFS= read -r line <"$1" 2>/dev/null || line=""' '    fi' '    printf "%s" "$line"' '}' '' 'normalize_mac() {' '    m=$(printf "%s" "$1" | tr A-F a-f | tr -d " ")' '    case "$m" in' '        *-*) m=$(printf "%s" "$m" | tr "-" ":") ;;' '    esac' '    case "$m" in' '        *:*) printf "%s" "$m" ;;' '        ????????????) printf "%s" "$m" | sed "s/../&:/g; s/:$//" ;;' '        *) printf "%s" "$m" ;;' '    esac' '}' '' 'json_escape() {' '    printf "%s" "$1" | tr -d "\000-\037" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g"' '}' '' 'server="${FF_SERVER:-$(cmdline_arg FF_SERVER)}"' 'case "$server" in' '    http://* | https://*) base="$server" ;;' '    "") base="" ;;' '    *) base="http://$server" ;;' 'esac' '' 'mac="${FF_MAC:-$(cmdline_arg FF_MAC)}"' '[ -n "$mac" ] && mac=$(normalize_mac "$mac")' 'if [ -z "$mac" ]; then' '    bootif=$(cmdline_arg BOOTIF)' '    case "$bootif" in' '        01-*) bootif=${bootif#01-} ;;' '    esac' '    mac=$(normalize_mac "$bootif")' 'fi' 'if [ -z "$mac" ]; then' '    for path in /sys/class/net/*; do' '        [ -d "$path" ] || continue' '        name=${path##*/}' '        [ "$name" = "lo" ] && continue' '        candidate=$(normalize_mac "$(read_first_line "$path/address")")' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '        [ -n "$candidate" ] && { mac="$candidate"; break; }' '    done' 'fi' '' 'image="${FF_IMAGE:-$(cmdline_arg FF_IMAGE)}"' '[ -n "$image" ] || image="ubuntu-24.04"' '' 'heartbeat_sec="${FF_HEARTBEAT_SEC:-30}"' 'case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac' 'runs="${FF_RUNS:-0}"' 'case "$runs" in "" | *[!0-9]*) runs=0 ;; esac' '' 'detect_ip() {' '    ip -4 -o addr show scope global 2>/dev/null |' '        awk "{print \$4}" | cut -d/ -f1 | head -n 1' '}' '' 'ip_addr="${FF_IP:-}"' 'if [ -z "$ip_addr" ]; then' '    waited=0' '    max_wait="${FF_WAIT_NET_SEC:-60}"' '    while [ "$waited" -lt "$max_wait" ]; do' '        ip_addr=$(detect_ip)' '        [ -n "$ip_addr" ] && break' '        waited=$((waited + 1))' '        sleep 1' '    done' 'fi' '' 'inject_ssh_key() {' '    key="${FF_SSH_PUBKEY:-}"' '    if [ -z "$key" ] && [ -r /run/fastfarm/ssh_pubkey ]; then' '        key=$(read_first_line /run/fastfarm/ssh_pubkey)' '    fi' '    if [ -z "$key" ] && [ -n "$base" ]; then' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '        key=$(wget -q -T 5 -O - "$base/boot/ssh_pubkey" 2>/dev/null | head -n 1)' '    fi' '    [ -n "$key" ] || return 0' '    ssh_dir="${FF_SSH_DIR:-/root/.ssh}"' '    mkdir -p "$ssh_dir" 2>/dev/null || return 0' '    chmod 700 "$ssh_dir" 2>/dev/null || true' '    auth="$ssh_dir/authorized_keys"' '    touch "$auth" 2>/dev/null || return 0' '    chmod 600 "$auth" 2>/dev/null || true' '    grep -qxF "$key" "$auth" 2>/dev/null || printf "%s\n" "$key" >>"$auth"' '}' 'inject_ssh_key' '' 'uptime_sec() {' '    up=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null)' '    case "$up" in "" | *[!0-9]*) up=0 ;; esac' '    printf "%s" "$up"' '}' '' 'post_ready() {' '    [ -n "$base" ] || return 1' '    body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec)}"' '    wget -q -T 10 -O /dev/null \' '        --header "Content-Type: application/json" \' '        --post-data "$body" \' '        "$base/api/v1/nodes/$mac/ready" 2>/dev/null' '}' '' 'if [ -z "$base" ] || [ -z "$mac" ]; then' '    echo "fastfarm-ready: FF_SERVER/MAC unresolved — agent idle" >&2' '    exit 1' 'fi' '' 'posted=0' 'while :; do' '    if post_ready; then' '        posted=$((posted + 1))' '        if [ "$runs" -gt 0 ] && [ "$posted" -ge "$runs" ]; then' '            exit 0' '        fi' '    fi' '    sleep "$heartbeat_sec"' 'done' >> /usr/local/bin/fastfarm-ready
+RUN chmod 755 /usr/local/bin/fastfarm-ready
+
+# systemd unit for fastfarm-ready + enable networking and sshd.
+RUN set -e; \
+	printf '%s\n' \
+		'[Unit]' \
+		'Description=FastFarm Boot-Ready Callback & Heartbeat Agent' \
+		'After=network-online.target ssh.service' \
+		'Wants=network-online.target' \
+		'' \
+		'[Service]' \
+		'Type=simple' \
+		'ExecStart=/usr/local/bin/fastfarm-ready' \
+		'Restart=always' \
+		'RestartSec=5' \
+		'' \
+		'[Install]' \
+		'WantedBy=multi-user.target' \
+		> /etc/systemd/system/fastfarm-ready.service; \
+	systemctl enable systemd-networkd.service systemd-networkd-wait-online.service \
+		systemd-resolved.service ssh.service fastfarm-ready.service; \
+	systemctl disable ssh.socket 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Custom FastFarm netboot initramfs (busybox-static + decompressed .ko closure)
+# ---------------------------------------------------------------------------
+RUN set -e; \
+	mkdir -p /stage/bin /stage/etc/ssl/certs \
+		/stage/proc /stage/sys /stage/dev/pts /stage/tmp \
+		/stage/newroot /stage/usr/share/udhcpc; \
+	cp /bin/busybox /stage/bin/busybox; \
+	cd /stage/bin; \
+	for applet in sh mount umount mknod modprobe insmod losetup switch_root \
+		udhcpc wget dmesg tail cat grep cut tr hostname halt ifconfig route \
+		mkdir rm cp ln sleep echo ls chmod uname dirname basename readlink \
+		sync poweroff reboot; do \
+		ln -s busybox "$applet"; \
+	done; \
+	cp /etc/ssl/certs/ca-certificates.crt /stage/etc/ssl/certs/; \
+	: > /stage/etc/resolv.conf; \
+	cd /
+
+# /init — netboot PID 1. Guards storage modprobe with kernel capability checks
+# so both built-in (=y) and modular (=m) loop/squashfs/overlay work cleanly.
+RUN printf '%s\n' '#!/bin/sh' '# /init — FastFarm Ubuntu netboot initramfs PID 1.' '#' '# POSIX sh / BusyBox ash only. No single-quote characters in this file.' '' 'export PATH=/bin:/sbin' '' 'fail_boot() {' '	echo ""' '	echo "============================================================"' '	echo "  FASTFARM NETBOOT FAILED"' '	echo "  reason: $1"' '	echo "============================================================"' '	dmesg 2>/dev/null | tail -n 20' '	echo "--- network interfaces ---"' '	cat /proc/net/dev 2>/dev/null' '	echo ""' '	if [ -e /dev/console ]; then' '		echo "dropping to debug shell on /dev/console"' '		exec sh </dev/console' '	fi' '	halt -f' '}' '' 'cmdline_arg() {' '	tr " " "\n" < /proc/cmdline 2>/dev/null |' '		grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' '' 'hostname fastfarm-netboot 2>/dev/null || true' '' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' 'mount -t tmpfs -o size=80% tmpfs /tmp || fail_boot "cannot mount tmpfs on /tmp"' '' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' 'modprobe loop 2>/dev/null || [ -e /dev/loop0 ] || [ -d /sys/module/loop ] || fail_boot "cannot load loop module"' 'modprobe squashfs 2>/dev/null || grep -qw squashfs /proc/filesystems || fail_boot "cannot load squashfs module"' 'modprobe overlay 2>/dev/null || grep -qw overlay /proc/filesystems || fail_boot "cannot load overlay module"' '' 'for drv in af_packet e1000e r8169 igb igc ixgbe tg3 bnx2x bnx2 virtio_net virtio_pci virtio_blk virtio; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'rootfs_url=$(cmdline_arg rootfs)' '[ -n "$rootfs_url" ] || fail_boot "no rootfs=<url> kernel argument"' '' 'if [ "$(cmdline_arg FF_SKIP_NET)" = "1" ]; then' '	echo "FF_SKIP_NET=1: skipping DHCP"' 'else' '	lease=0' '	for nicdir in /sys/class/net/*; do' '		[ -d "$nicdir" ] || continue' '		nic=${nicdir##*/}' '		[ "$nic" = "lo" ] && continue' '		echo "trying DHCP on $nic"' '		if udhcpc -i "$nic" -n -q -t 5 -s /usr/share/udhcpc/default.script; then' '			lease=1' '			break' '		fi' '	done' '	[ "$lease" = "1" ] || fail_boot "no DHCP lease on any NIC"' 'fi' '' 'echo "fetching $rootfs_url"' 'wget -T 120 -O /tmp/rootfs.squashfs "$rootfs_url" ||' '	fail_boot "wget failed for $rootfs_url"' '[ -s /tmp/rootfs.squashfs ] || fail_boot "downloaded rootfs is empty"' '' '[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0' 'losetup /dev/loop0 /tmp/rootfs.squashfs || fail_boot "losetup failed"' 'mkdir -p /tmp/ro /tmp/work/upper /tmp/work/work /newroot' 'mount -t squashfs -o ro /dev/loop0 /tmp/ro ||' '	fail_boot "squashfs mount failed"' 'mount -t overlay overlay \' '	-o lowerdir=/tmp/ro,upperdir=/tmp/work/upper,workdir=/tmp/work/work \' '	/newroot || fail_boot "overlay mount failed"' '[ -x /newroot/sbin/init ] || fail_boot "image has no executable /sbin/init"' '' 'echo "switching root into Ubuntu 24.04 systemd"' 'exec switch_root /newroot /sbin/init' 'fail_boot "switch_root failed"' > /stage/init
+RUN chmod 755 /stage/init
+
+# udhcpc event script for the initramfs.
+RUN printf '%s\n' '#!/bin/sh' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	ifconfig "$interface" 0.0.0.0 up 2>/dev/null || ip link set "$interface" up 2>/dev/null || true' '	;;' 'esac' 'exit 0' > /stage/usr/share/udhcpc/default.script
+RUN chmod 755 /stage/usr/share/udhcpc/default.script
+
+# Kernel module closure for the netboot initramfs. Ubuntu 24.04 ships zstd-
+# compressed modules (.ko.zst); decompress every staged module to plain .ko
+# and run depmod -b /stage so busybox-static modprobe loads them directly
+# without needing a zstd library in the initramfs.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	depmod -a "$kv"; \
+	moddir="/lib/modules/$kv"; \
+	test -f "$moddir/modules.dep"; \
+	test -f "$moddir/modules.builtin"; \
+	mkdir -p "/stage/lib/modules/$kv"; \
+	: > /tmp/seeds.lines; \
+	for m in af_packet loop squashfs overlay; do \
+		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+		if [ -z "$line" ]; then \
+			if grep -Eq "/$m\.ko" "$moddir/modules.builtin"; then \
+				echo "required module $m is built into the kernel"; \
+				continue; \
+			fi; \
+			if [ "$m" = "af_packet" ] && grep -Eq "^CONFIG_PACKET=y$" "/boot/config-$kv" 2>/dev/null; then \
+				echo "required module af_packet is built into the kernel (CONFIG_PACKET=y)"; \
+				continue; \
+			fi; \
+			echo "required seed module $m not in modules.dep or modules.builtin" >&2; \
+			exit 1; \
+		fi; \
+		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	for m in e1000e r8169 igb igc ixgbe tg3 bnx2x bnx2 virtio_ring virtio virtio_pci virtio_net; do \
+		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+		if [ -z "$line" ]; then \
+			echo "best-effort seed module $m not in modules.dep (built-in or absent); skipping"; \
+			continue; \
+		fi; \
+		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	while read -r line; do \
+		for f in $line; do \
+			f="${f%:}"; \
+			case "$f" in \
+			*/*.ko.zst) \
+				d="${f%/*}"; \
+				mkdir -p "/stage/lib/modules/$kv/$d"; \
+				zstd -d -q -f -o "/stage/lib/modules/$kv/${f%.zst}" "$moddir/$f"; \
+				;; \
+			*/*.ko.gz) \
+				d="${f%/*}"; \
+				mkdir -p "/stage/lib/modules/$kv/$d"; \
+				gzip -dc "$moddir/$f" > "/stage/lib/modules/$kv/${f%.gz}"; \
+				;; \
+			*/*.ko) \
+				d="${f%/*}"; \
+				mkdir -p "/stage/lib/modules/$kv/$d"; \
+				cp "$moddir/$f" "/stage/lib/modules/$kv/$f"; \
+				;; \
+			esac; \
+		done; \
+	done < /tmp/seeds.lines; \
+	cp "$moddir/modules.order" "/stage/lib/modules/$kv/modules.order" 2>/dev/null || true; \
+	cp "$moddir/modules.builtin" "/stage/lib/modules/$kv/modules.builtin"; \
+	depmod -b /stage "$kv"; \
+	echo "staged $(find /stage/lib/modules -name '*.ko' | wc -l) uncompressed .ko files"
+
+# Remove stock Ubuntu initrd.img* and pack our custom netboot initramfs as
+# the ONLY initramfs under /boot/.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	rm -f /boot/initrd.img* /boot/initramfs*; \
+	cd /stage; \
+	find . | cpio -o -H newc 2>/dev/null | gzip -9 > "/boot/initramfs-$kv"; \
+	cd /; \
+	size="$(stat -c %s "/boot/initramfs-$kv")"; \
+	echo "initramfs-$kv: $size bytes"; \
+	test -s "/boot/initramfs-$kv"; \
+	test "$size" -lt $((50 * 1024 * 1024))
+
+RUN rm -rf /stage /tmp/kver /tmp/seeds.lines
+RUN ls -l /boot

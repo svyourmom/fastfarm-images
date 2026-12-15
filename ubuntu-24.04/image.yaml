@@ -1,0 +1,10 @@
+name: ubuntu-24.04
+arch: x86_64
+priority: 10
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#ubuntu"
+required_tags:
+  - "#ubuntu"
+kernel_args: "console=tty0 console=ttyS0,115200"
