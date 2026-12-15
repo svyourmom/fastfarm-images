@@ -71,9 +71,11 @@ RUN set -e; \
 		'PubkeyAuthentication yes' \
 		'PasswordAuthentication no' \
 		> /etc/ssh/sshd_config.d/01-fastfarm.conf; \
-	sshd -T | grep -q "^permitrootlogin prohibit-password$" && \
-	sshd -T | grep -q "^pubkeyauthentication yes$" && \
-	sshd -T | grep -q "^passwordauthentication no$"
+	sshd -T > /tmp/sshd_T; \
+	grep -Eq "^permitrootlogin (prohibit-password|without-password)$" /tmp/sshd_T && \
+	grep -q "^pubkeyauthentication yes$" /tmp/sshd_T && \
+	grep -q "^passwordauthentication no$" /tmp/sshd_T && \
+	rm -f /tmp/sshd_T
 
 # Stateless hostname, ephemeral machine-id, and login banner.
 RUN set -e; \
@@ -128,7 +130,8 @@ RUN set -e; \
 		> /etc/systemd/system/fastfarm-ready.service; \
 	systemctl enable systemd-networkd.service systemd-networkd-wait-online.service \
 		systemd-resolved.service ssh.service fastfarm-ready.service; \
-	systemctl disable ssh.socket 2>/dev/null || true
+	systemctl disable ssh.socket 2>/dev/null || true; \
+	rm -f /etc/systemd/system/ssh.service.requires/ssh.socket
 
 # ---------------------------------------------------------------------------
 # Custom FastFarm netboot initramfs (busybox-static + decompressed .ko closure)
