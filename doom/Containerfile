@@ -175,9 +175,9 @@ RUN set -e; \
 	test -s "/boot/initramfs-$kv"; \
 	test "$size" -lt $((20 * 1024 * 1024))
 
-# /usr/local/bin/fastfarm-doom — framebuffer launcher (best-effort USB keyboard
-# modules, hides console cursor on tty1, runs fbdoom on /dev/fb0 with restart).
-RUN printf '%s\n' '#!/bin/sh' '# Launch fbDOOM on /dev/fb0 with Freedoom Phase 1.' '' 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin' 'export FRAMEBUFFER=/dev/fb0' '' '# Best-effort USB HID keyboard modules for bare-metal servers (VMs usually' '# use PS/2 i8042 which is built in).' 'for drv in xhci_pci ehci_pci ohci_pci usbhid hid_generic; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'while :; do' '	if [ -e /dev/fb0 ]; then' '		printf "\033[?25l" >/dev/tty1 2>/dev/null || true' '		echo "fastfarm-doom: launching fbDOOM on /dev/fb0" >&2' '		if [ -e /dev/tty1 ]; then' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad </dev/tty1 >/dev/tty1 2>&1 || true' '		else' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad || true' '		fi' '		sleep 1' '	else' '		echo "fastfarm-doom: /dev/fb0 not found; waiting..." >&2' '		sleep 5' '	fi' 'done' > /usr/local/bin/fastfarm-doom
+# /usr/local/bin/fastfarm-doom — framebuffer launcher (loads DRM/framebuffer +
+# USB keyboard modules, hides console cursor on tty1, runs fbdoom on /dev/fb0).
+RUN printf '%s\n' '#!/bin/sh' '# Launch fbDOOM on /dev/fb0 with Freedoom Phase 1.' '' 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin' 'export FRAMEBUFFER=/dev/fb0' '' '# Best-effort framebuffer/DRM drivers (simpledrm covers UEFI/BIOS efifb on' '# bare metal and VMs; bochs/virtio_gpu/qxl/cirrus cover QEMU/KubeVirt) plus' '# USB HID keyboard drivers for bare-metal servers.' 'for drv in simpledrm bochs virtio_gpu qxl cirrus xhci_pci ehci_pci ohci_pci usbhid hid_generic; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'while :; do' '	if [ -e /dev/fb0 ]; then' '		printf "\033[?25l" >/dev/tty1 2>/dev/null || true' '		echo "fastfarm-doom: launching fbDOOM on /dev/fb0" >&2' '		if [ -e /dev/tty1 ]; then' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad </dev/tty1 >/dev/tty1 2>&1 || true' '		else' '			/usr/local/bin/fbdoom -iwad /usr/share/doom/freedoom1.wad || true' '		fi' '		sleep 1' '	else' '		echo "fastfarm-doom: /dev/fb0 not found; waiting..." >&2' '		sleep 5' '	fi' 'done' > /usr/local/bin/fastfarm-doom
 RUN chmod 755 /usr/local/bin/fastfarm-doom
 
 # /sbin/init — target image PID 1 (DHCP, sshd, fastfarm-ready, fbDOOM).
