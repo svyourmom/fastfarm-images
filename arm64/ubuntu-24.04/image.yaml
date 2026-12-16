@@ -1,5 +1,5 @@
-name: ubuntu-24.04
-arch: x86_64
+name: ubuntu-24.04-arm64
+arch: arm64
 priority: 10
 source:
   containerfile: ./Containerfile
@@ -7,4 +7,4 @@ tags:
   - "#ubuntu"
 required_tags:
   - "#ubuntu"
-kernel_args: "console=tty0 console=ttyS0,115200"
+kernel_args: "console=tty0 console=ttyAMA0,115200"

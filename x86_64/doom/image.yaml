@@ -1,4 +1,4 @@
-name: doom
+name: doom-x86_64
 arch: x86_64
 priority: 10
 source:
