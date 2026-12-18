@@ -1,0 +1,12 @@
+name: k8s-rocm-x86_64
+arch: x86_64
+priority: 10
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#k8s"
+  - "#amd"
+required_tags:
+  - "#k8s"
+  - "#amd"
+kernel_args: "console=tty0 console=ttyS0,115200"

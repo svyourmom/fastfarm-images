@@ -1,0 +1,12 @@
+name: k8s-nvidia-x86_64
+arch: x86_64
+priority: 10
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#k8s"
+  - "#nvidia"
+required_tags:
+  - "#k8s"
+  - "#nvidia"
+kernel_args: "console=tty0 console=ttyS0,115200"
