@@ -20,6 +20,7 @@ Recipes are organized into top-level architecture directories (`x86_64/` and `ar
 | `x86_64/alpine-compute/` | `alpine-compute-x86_64` | `x86_64` | `#compute` | Minimal Alpine 3.20 netboot compute image with `python3`, `htop`, `iperf3`, SSH, and `fastfarm-ready`. Add manual tag `#compute` to a node (or pin it) in Node Inventory to boot it. |
 | `x86_64/ubuntu-24.04/` | `ubuntu-24.04-x86_64` | `x86_64` | `#ubuntu` | Full Ubuntu 24.04 LTS netboot image (`linux-image-generic` + real `systemd` PID 1, `systemd-networkd` DHCP, `openssh-server`, `fastfarm-ready.service`, and custom `busybox-static` netboot initramfs). Add manual tag `#ubuntu` (or pin it) in Node Inventory. |
 | `x86_64/doom/` | `doom-x86_64` | `x86_64` | `#doom` | Showcase Alpine 3.20 netboot image running `fbDOOM` + Freedoom Phase 1 (`freedoom1.wad`) directly on `/dev/fb0` (UEFI `efifb` / VGA framebuffer — no X11/GPU drivers required) alongside SSH and `fastfarm-ready`. Add manual tag `#doom` (or pin it) and open the VM VNC console or attach a monitor + keyboard. |
+| `x86_64/k8s/` | `k8s-x86_64` | `x86_64` | `#k8s` | Kubernetes (k3s `v1.37.3+k3s1`, SHA-256 verified) netboot node image with `k8s-agent`, `fastfarm-ready`, `iptables`, `socat`, and SSH. Select this image when creating a cluster on the **Clustering** page (required — the built-in `default` image does not include `k3s` or `k8s-agent`). |
 
 ### `arm64/`
 
