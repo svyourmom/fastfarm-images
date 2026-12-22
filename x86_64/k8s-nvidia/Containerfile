@@ -60,6 +60,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Base stack (mirrors x86_64/ubuntu-24.04) + the k3s runtime deps
 # (iptables, socat, conntrack) + curl for the add-on reconciler.
+# udev is required: networkd waits for udev initialization before applying
+# .network files, including the DHCP configuration that supplies DNS servers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	linux-image-generic-hwe-24.04 \
 	busybox-static \
@@ -78,6 +80,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	systemd \
 	systemd-resolved \
 	systemd-sysv \
+	udev \
 	wget \
 	zstd \
 	&& rm -rf /var/lib/apt/lists/*
@@ -127,7 +130,9 @@ RUN set -e; \
 	modinfo -k "$kv" nvidia_uvm > /dev/null; \
 	modinfo -k "$kv" nvidia_modeset > /dev/null; \
 	test -x /usr/bin/nvidia-smi; \
-	echo "kernel $kv: NVIDIA modules present, nvidia-smi installed"
+	test -x /usr/lib/systemd/systemd-udevd; \
+	test -x /usr/bin/udevadm; \
+	echo "kernel $kv: NVIDIA modules present, nvidia-smi and udev installed"
 
 # Pinned k3s release (Slice A decision D1, shared with x86_64/k8s): the
 # exact version + SHA-256 of the amd64 binary, taken from the public
@@ -241,6 +246,7 @@ RUN set -e; \
 		> /etc/systemd/system/k8s-agent.service; \
 	systemctl enable systemd-networkd.service systemd-networkd-wait-online.service \
 		systemd-resolved.service ssh.service k8s-agent.service; \
+	systemctl add-wants sysinit.target systemd-udevd.service; \
 	systemctl disable ssh.socket 2>/dev/null || true; \
 	rm -f /etc/systemd/system/ssh.service.requires/ssh.socket
 
