@@ -9,4 +9,4 @@ tags:
 required_tags:
   - "#k8s"
   - "#nvidia"
-kernel_args: "console=tty0 console=ttyS0,115200"
+kernel_args: "console=tty0 console=ttyS0,115200 FF_K3S_DEFAULT_RUNTIME=nvidia"
