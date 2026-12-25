@@ -9,7 +9,9 @@ Recipes are organized into top-level architecture directories (`x86_64/` and `ar
 1. Open the FastFarm Web UI → **Images** (`/images`).
 2. Under **Connected Git Repositories**, click **+ Connect Git Repo**.
 3. Enter `https://github.com/svyourmom/fastfarm-images` (branch `main`) and click **Connect**, then **Sync All**.
-4. FastFarm recursively discovers every `<arch>/<name>/image.yaml` manifest, registers all image definitions, and automatically builds the `Containerfile` recipes matching your FastFarm host's architecture (`x86_64` or `arm64`), leaving foreign-arch `Containerfile` recipes `pending` instead of failing them.
+4. FastFarm recursively discovers every `<arch>/<name>/image.yaml` manifest and registers all image definitions lazily as `pending` without building every recipe up front. Pinning an image to a node, assigning it to a cluster, or clicking **Build** on the **Images** page queues its build on demand (one at a time in FIFO order).
+
+All recipes ship the unified `fastfarm-ready` agent (`/usr/local/bin/fastfarm-ready`), providing boot-ready callbacks, 30 s heartbeats, SSH public-key injection, Time Management clock telemetry / boot-time NTP & timezone config, and one-shot in-band OS reboot (`systemctl reboot` on systemd images; `reboot -f` on Alpine images).
 
 ## Included Images
 
