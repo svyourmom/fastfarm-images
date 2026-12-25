@@ -11,7 +11,7 @@ Recipes are organized into top-level architecture directories (`x86_64/` and `ar
 3. Enter `https://github.com/svyourmom/fastfarm-images` (branch `main`) and click **Connect**, then **Sync All**.
 4. FastFarm recursively discovers every `<arch>/<name>/image.yaml` manifest and registers all image definitions lazily as `pending` without building every recipe up front. Pinning an image to a node, assigning it to a cluster, or clicking **Build** on the **Images** page queues its build on demand (one at a time in FIFO order).
 
-All recipes ship the unified `fastfarm-ready` agent (`/usr/local/bin/fastfarm-ready`), providing boot-ready callbacks, 30 s heartbeats, SSH public-key injection, Time Management clock telemetry / boot-time NTP & timezone config, and one-shot in-band OS reboot (`systemctl reboot` on systemd images; `reboot -f` on Alpine images).
+All recipes ship the unified `fastfarm-ready` agent (`/usr/local/bin/fastfarm-ready`), providing boot-ready callbacks, 30 s heartbeats, SSH public-key injection, Time Management clock telemetry / boot-time NTP (`ntpd -n -q -p`, with BusyBox & HTTP relay `server_time_ms` fallback) / timezone & opt-in RTC sync, live Kubernetes `k8s_node` / `k8s_ready` reporting (on `#k8s` recipes), a one-time `/dev/tty0` **FastFarm Online** console banner (suppressed on `doom`), and one-shot in-band OS reboot (`systemctl reboot` on systemd images; `reboot -f` on Alpine images).
 
 ## Included Images
 
