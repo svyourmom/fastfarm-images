@@ -82,6 +82,7 @@ RUN set -e; \
 	printf '%s\n' 'fastfarm-ubuntu' > /etc/hostname; \
 	printf '%s\n' '127.0.0.1 localhost' '127.0.1.1 fastfarm-ubuntu' > /etc/hosts; \
 	: > /etc/machine-id; \
+	rm -f /var/lib/dbus/machine-id; \
 	: > /etc/fstab; \
 	printf '%s\n' '============================================================' \
 		'  FastFarm image: ubuntu-24.04 (Ubuntu 24.04 LTS + systemd)' \
@@ -95,7 +96,7 @@ RUN set -e; \
 # replaced at build time), so use systemd-tmpfiles to symlink it at boot.
 RUN set -e; \
 	mkdir -p /etc/systemd/network /etc/systemd/system/systemd-networkd-wait-online.service.d /etc/tmpfiles.d; \
-	printf '%s\n' '[Match]' 'Name=e*' '' '[Network]' 'DHCP=ipv4' \
+	printf '%s\n' '[Match]' 'Name=e*' '' '[Network]' 'DHCP=ipv4' '' '[DHCPv4]' 'ClientIdentifier=mac' \
 		> /etc/systemd/network/20-dhcp.network; \
 	printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=30' \
 		> /etc/systemd/system/systemd-networkd-wait-online.service.d/any.conf; \
