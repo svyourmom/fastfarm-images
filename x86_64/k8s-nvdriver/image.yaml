@@ -1,0 +1,12 @@
+name: k8s-nvdriver-x86_64
+arch: x86_64
+priority: 15
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#k8s"
+  - "#nvdriver"
+required_tags:
+  - "#k8s"
+  - "#nvdriver"
+kernel_args: "console=tty0 console=ttyS0,115200 FF_K3S_DEFAULT_RUNTIME=nvidia"
